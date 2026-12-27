@@ -1,0 +1,9 @@
+data_bci/
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+*.mat
+*.zip
+*.pth
+*.pt
+.env*
