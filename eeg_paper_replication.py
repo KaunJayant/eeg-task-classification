@@ -1,20 +1,8 @@
-# %% [markdown]
-# # EEG Classification using Deep Neural Networks
-# ## Replication of Paper: BCI Competition III Dataset V
-#
-# **Objective:** Faithfully replicate the EEG classification pipeline described in the paper using:
-# - BCI Competition III Dataset V (precomputed PSD features)
-# - Task-wise PSD averaging + leave-one-subject-out cross-validation
-# - CNN (primary) and DNN (secondary) architectures
-#
-# **Priority:** Fidelity to paper > Performance
-#
-# ---
+"""Pooled and within-participant EEG task classification on BCI III Dataset V.
 
-# %% [markdown]
-# ## 1. Imports and Configuration
-
-# %%
+For generalization to a new participant, run benchmark.py instead.
+"""
+from models import EEG_CNN, EEG_DNN
 import os
 import random
 import zipfile
@@ -47,18 +35,9 @@ SEED = 42
 
 # -- Training -----------------------------------------------------------------
 LR          = 0.001   # [assumed] paper does not specify; Adam default
-BATCH_SIZE  = 512     # [Final-Run] Ultra-fast and stable
-EPOCHS      = 300     # [Final-Run] Full convergence
-DROPOUT_CNN = 0.3
-DROPOUT_DNN = 0.2
+BATCH_SIZE  = 512
+EPOCHS      = 300
 L2_LAMBDA   = 1e-4
-
-# -- DNN Architecture ---------------------------------------------------------
-DNN_HIDDEN_LAYERS = [512, 256, 128, 64]
-
-# -- CNN Architecture ---------------------------------------------------------
-FC1_UNITS = 128       # [assumed] paper does not specify FC widths
-FC2_UNITS = 64        # [assumed] paper does not specify FC widths
 
 # -- Dataset ------------------------------------------------------------------
 N_SUBJECTS      = 3
@@ -79,9 +58,6 @@ CNN_INPUT_CHANNELS = 1
 CNN_INPUT_H = N_CHANNELS    # 8
 CNN_INPUT_W = N_FREQ_BINS   # 12
 
-# -- DNN Architecture (best topology from Table 2) ---------------------------
-DNN_HIDDEN_LAYERS = [12, 24, 12, 24, 12]  # paper: "5 hidden layers: 12, 24, 12, 24, 12"
-
 # -- Data directory -----------------------------------------------------------
 # Works in both .py scripts and Jupyter notebooks
 try:
@@ -89,6 +65,8 @@ try:
 except NameError:
     _base_dir = os.getcwd()
 DATA_DIR = os.path.join(_base_dir, "data_bci")
+PLOT_DIR = os.path.join(_base_dir, "runs", "pooled")
+os.makedirs(PLOT_DIR, exist_ok=True)
 
 print("Configuration loaded successfully.")
 print(f"  Device: {'cuda' if torch.cuda.is_available() else 'cpu'}")
@@ -399,17 +377,8 @@ for s_id in [1, 2, 3]:
         n = subject_tasks[s_id][label].shape[0]
         print(f"  Task {label} ({LABEL_NAMES[label]}): {n} samples")
 
-# %% [markdown]
-# ## 5. PSD Averaging Pipeline
-#
-# **Paper step 2:** Compute the mean PSD vector per task per subject.
-#
-# **Paper step 3:** Combine two subjects by averaging their task-wise mean
-# PSD vectors.
-#
-# This produces the "averaged training data" used for classification.
 
-# %%
+# ## 5. Task means for inspection only
 def compute_task_means(task_groups):
     """
     Compute mean PSD vector for each task.
@@ -452,28 +421,15 @@ for s_id in [1, 2, 3]:
               f"std={vec.std():.4f}, shape={vec.shape}")
 
 # %% [markdown]
-# ## 6. Cross-Validation Setup
-#
-# **Paper steps 3-5:** Leave-one-subject-out cross-validation:
-#
-# | Fold | Train (averaged pair) | Test |
-# |------|----------------------|------|
-# | 1    | Subject 1 + Subject 2 | Subject 3 |
-# | 2    | Subject 1 + Subject 3 | Subject 2 |
-# | 3    | Subject 2 + Subject 3 | Subject 1 |
-#
-# **Training data:** All individual PSD samples from both training subjects
-# are pooled together. The pairwise PSD averaging described in the paper
-# is used as a preprocessing normalization step -- the actual training
-# uses all individual samples from the two training subjects.
-#
-# **Test data:** All individual PSD samples from the left-out subject.
 
+# ## 6. Pooled row-level splits
+# This reproduces the initial experiment. Scaling prior to splitting
+# lets held-out rows influence the feature distribution.
 # %%
 FOLDS = [
-    {"fold_idx": 0, "name": "Global_Split_1"},
-    {"fold_idx": 1, "name": "Global_Split_2"},
-    {"fold_idx": 2, "name": "Global_Split_3"},
+    {"fold_idx": 0, "name": "Pooled_1"},
+    {"fold_idx": 1, "name": "Pooled_2"},
+    {"fold_idx": 2, "name": "Pooled_3"},
 ]
 
 # Pool all subjects into a single dataset for Stratified 3-Fold CV
@@ -488,13 +444,13 @@ for s_id in [1, 2, 3]:
         f = subject_tasks[s_id][label]
         subject_features.append(f)
         subject_labels.append(np.full(f.shape[0], LABEL_MAP[label]))
-    
+
     # Scale this subject alone
     s_X = np.concatenate(subject_features, axis=0)
     s_y = np.concatenate(subject_labels, axis=0)
     scaler = StandardScaler()
     s_X = scaler.fit_transform(s_X)
-    
+
     all_feat.append(s_X)
     all_lab.append(s_y)
 
@@ -510,13 +466,13 @@ def prepare_fold(fold_config, subject_means, subject_tasks):
     """
     fold_i = fold_config["fold_idx"]
     train_idx, test_idx = GENERATED_FOLDS[fold_i]
-    
+
     train_X, test_X = GLOBAL_X[train_idx], GLOBAL_X[test_idx]
     train_y, test_y = GLOBAL_y[train_idx], GLOBAL_y[test_idx]
-    
+
     # Global pooling normalization is already handled per-subject above.
     # No further scaling needed here to preserve inter-subject relationships.
-    
+
     return train_X, train_y, test_X, test_y
 
 
@@ -527,128 +483,8 @@ for i, fold in enumerate(FOLDS):
     print(f"  Train: {train_X.shape}, labels distribution={np.bincount(train_y, minlength=3)}")
     print(f"  Test:  {test_X.shape}, label distribution={np.bincount(test_y, minlength=3)}")
 
-# %% [markdown]
-# ### Note on Training Data
-#
-# The paper's preprocessing involves:
-# 1. Grouping training samples by task
-# 2. Computing per-subject task-wise mean PSD
-# 3. Pairwise averaging of two subjects' means
-#
-# For training the DNN/CNN, we use the **individual samples from both
-# training subjects** pooled together. The pairwise averaging step produces
-# representative prototypes, but the deep network trains on all available
-# individual samples for the two subjects in each fold.
 
-# %% [markdown]
-# ## 7. CNN Model Definition
-#
-# **Paper architecture (Figure 3):**
-# - 5 convolutional layers (CNV1-CNV5)
-# - CNV1: 32 filters, 3x3 kernel
-# - CNV2-CNV5: 16 filters, 3x3 kernel
-# - First 4 conv layers followed by: MaxPool(2x2), BatchNorm, Dropout(0.3)
-# - 2 fully connected layers (FC1: 128, FC2: 64) [assumed widths]
-# - Output layer: 3 units (softmax)
-# - Activation: ReLU
-# - L2 regularization: 0.01 (via weight_decay in optimizer)
-#
-# **CNN Input Reshape (assumption):**
-# The 96-dim PSD vector is reshaped to (1, 8, 12): 1 channel x 8 rows x 12 cols.
-# This preserves the physical structure: channels x frequency components.
-#
-# **Note:** Because the spatial dimensions are small (8x12), max pooling 2x2
-# applied 4 times would reduce the feature map to near-zero size. We use
-# `padding=1` on all conv layers to preserve dimensionality and apply adaptive
-# pooling before the FC layers.
-
-# %%
-class EEG_CNN(nn.Module):
-    """
-    CNN architecture from the paper:
-    5 conv layers -> 2 FC layers -> 3-class output.
-
-    Note on adaptation for PSD input:
-    The paper's CNN was designed for SSFI arrays. With our (1, 8, 12) PSD
-    input, only the first 2 MaxPool(2x2) operations are feasible
-    (8->4->2 and 12->6->3). Conv3-5 apply convolutions without further pooling
-    to avoid zero-sized feature maps. An AdaptiveAvgPool2d(1,1) is used
-    before the FC layers.
-    """
-
-    def __init__(self):
-        super().__init__()
-
-        # CNV1: 32 filters, 3x3, padding=1
-        # Input: (1, 8, 12) -> after pool: (32, 4, 6)
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(CNN_INPUT_CHANNELS, 32, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(kernel_size=2, stride=2),
-            nn.BatchNorm2d(32),
-            nn.Dropout2d(DROPOUT_CNN),
-        )
-
-        # CNV2: 16 filters
-        # Input: (32, 4, 6) -> after pool: (16, 2, 3)
-        self.conv2 = nn.Sequential(
-            nn.Conv2d(32, 16, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(kernel_size=2, stride=2),
-            nn.BatchNorm2d(16),
-            nn.Dropout2d(DROPOUT_CNN),
-        )
-
-        # CNV3: 16 filters (no pool -- spatial dims already 2x3)
-        self.conv3 = nn.Sequential(
-            nn.Conv2d(16, 16, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.BatchNorm2d(16),
-            nn.Dropout2d(DROPOUT_CNN),
-        )
-
-        # CNV4: 16 filters (no pool)
-        self.conv4 = nn.Sequential(
-            nn.Conv2d(16, 16, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.BatchNorm2d(16),
-            nn.Dropout2d(DROPOUT_CNN),
-        )
-
-        # CNV5: 16 filters (no pool per paper -- only first 4 have it)
-        self.conv5 = nn.Sequential(
-            nn.Conv2d(16, 16, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.BatchNorm2d(16),
-            nn.Dropout2d(DROPOUT_CNN),
-        )
-
-        # Adaptive pooling to collapse spatial dims -> (16, 1, 1)
-        self.adaptive_pool = nn.AdaptiveAvgPool2d((1, 1))
-
-        # Fully connected layers
-        self.fc = nn.Sequential(
-            nn.Linear(16, FC1_UNITS),
-            nn.ReLU(),
-            nn.Dropout(DROPOUT_CNN),
-            nn.Linear(FC1_UNITS, FC2_UNITS),
-            nn.ReLU(),
-            nn.Dropout(DROPOUT_CNN),
-            nn.Linear(FC2_UNITS, N_CLASSES),
-        )
-
-    def forward(self, x):
-        # x shape: (batch, 1, 8, 12)
-        x = self.conv1(x)          # -> (batch, 32, 4, 6)
-        x = self.conv2(x)          # -> (batch, 16, 2, 3)
-        x = self.conv3(x)          # -> (batch, 16, 2, 3)
-        x = self.conv4(x)          # -> (batch, 16, 2, 3)
-        x = self.conv5(x)          # -> (batch, 16, 2, 3)
-        x = self.adaptive_pool(x)  # -> (batch, 16, 1, 1)
-        x = x.view(x.size(0), -1)  # -> (batch, 16)
-        x = self.fc(x)
-        return x
-
+# ## 7. CNN dimensions
 
 # Test the CNN with a dummy input
 dummy_input = torch.randn(2, CNN_INPUT_CHANNELS, CNN_INPUT_H, CNN_INPUT_W)
@@ -657,45 +493,7 @@ dummy_output = cnn_test(dummy_input)
 print(f"CNN test -- input: {dummy_input.shape} -> output: {dummy_output.shape}")
 print(f"CNN parameters: {sum(p.numel() for p in cnn_test.parameters()):,}")
 
-# %% [markdown]
-# ## 8. DNN Model Definition (Secondary Reference)
-#
-# **Paper (Table 2, best topology):**
-# - 5 hidden layers: 12, 24, 12, 24, 12
-# - ReLU activation
-# - Dropout: 0.5
-# - Softmax output (3 classes)
-# - Input: 96-dim PSD vector (no reshape needed)
-
-# %%
-class EEG_DNN(nn.Module):
-    """
-    DNN architecture from the paper:
-    5 hidden layers (12-24-12-24-12) -> 3-class output.
-    """
-
-    def __init__(self):
-        super().__init__()
-
-        layers = []
-        in_dim = N_FEATURES  # 96
-
-        for hidden_dim in DNN_HIDDEN_LAYERS:
-            layers.extend([
-                nn.Linear(in_dim, hidden_dim),
-                nn.BatchNorm1d(hidden_dim),
-                nn.ReLU(),
-            ])
-            in_dim = hidden_dim
-            
-        layers.append(nn.Dropout(DROPOUT_DNN))
-        layers.append(nn.Linear(in_dim, N_CLASSES))
-        self.network = nn.Sequential(*layers)
-
-    def forward(self, x):
-        # x shape: (batch, 96)
-        return self.network(x)
-
+# ## 8. DNN dimensions
 
 # Test the DNN with a dummy input
 dummy_flat = torch.randn(2, N_FEATURES)
@@ -704,15 +502,7 @@ dummy_out = dnn_test(dummy_flat)
 print(f"DNN test -- input: {dummy_flat.shape} -> output: {dummy_out.shape}")
 print(f"DNN parameters: {sum(p.numel() for p in dnn_test.parameters()):,}")
 
-# %% [markdown]
-# ## 9. Training Loop
-#
-# - Loss: Cross-entropy
-# - Optimizer: Adam with weight_decay=0.01 (L2 regularization)
-# - Epochs: 64
-# - Batch size: 10
-
-# %%
+# ## 9. Training loop
 def make_dataloader(X, y, batch_size, shuffle=True):
     """Create a PyTorch DataLoader from numpy arrays."""
     X_tensor = torch.FloatTensor(X)
@@ -735,14 +525,14 @@ def train_model(model, train_loader, val_X, val_y, model_name="Model",
         is_cnn: if True, reshape input to (batch, 1, 8, 12)
     """
     model = model.to(device)
-    
-    # Calculate Class Weights to fix Left-Hand task weakness
+
+    # Weight classes by inverse frequency.
     # (weight = 1.0 / counts)
     class_counts = np.bincount(train_loader.dataset.tensors[1].numpy())
     weights = 1.0 / class_counts
     weights = weights / weights.sum() * len(class_counts)
     weights_tensor = torch.FloatTensor(weights).to(device)
-    
+
     criterion = nn.CrossEntropyLoss(weight=weights_tensor)
     optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=l2)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
@@ -834,7 +624,7 @@ print("Training utilities defined.")
 
 # %%
 print("=" * 70)
-print("CNN MODEL -- Leave-One-Subject-Out Cross-Validation")
+print("CNN MODEL -- Pooled stratified cross-validation")
 print("=" * 70)
 
 cnn_results = []
@@ -866,7 +656,7 @@ for fold_idx, fold_config in enumerate(FOLDS):
 
     cnn_results.append({
         "fold": fold_idx + 1,
-        "test_subject": fold_config["name"],
+        "split_name": fold_config["name"],
         "accuracy": acc,
         "f1_macro": f1,
         "confusion_matrix": cm,
@@ -884,7 +674,7 @@ for fold_idx, fold_config in enumerate(FOLDS):
 
 # %%
 print("\n" + "=" * 70)
-print("DNN MODEL -- Leave-One-Subject-Out Cross-Validation")
+print("DNN MODEL -- Pooled stratified cross-validation")
 print("=" * 70)
 
 dnn_results = []
@@ -912,7 +702,7 @@ for fold_idx, fold_config in enumerate(FOLDS):
 
     dnn_results.append({
         "fold": fold_idx + 1,
-        "test_subject": fold_config["name"],
+        "split_name": fold_config["name"],
         "accuracy": acc,
         "f1_macro": f1,
         "confusion_matrix": cm,
@@ -937,10 +727,10 @@ def print_results_table(results, model_name):
     print(f"\n{'=' * 60}")
     print(f"  {model_name} -- Fold-wise Results")
     print(f"{'=' * 60}")
-    print(f"  {'Fold':<6} {'Test Subj':<11} {'Accuracy':<12} {'Macro F1':<12}")
+    print(f"  {'Fold':<6} {'Split':<11} {'Accuracy':<12} {'Macro F1':<12}")
     print(f"  {'-' * 41}")
     for r in results:
-        print(f"  {r['fold']:<6} S{r['test_subject']:<10} "
+        print(f"  {r['fold']:<6} {r['split_name']:<10} "
               f"{r['accuracy']:<12.4f} {r['f1_macro']:<12.4f}")
     print(f"  {'-' * 41}")
 
@@ -966,17 +756,17 @@ class_names = ["Left", "Right", "Word"]
 for i, r in enumerate(cnn_results):
     disp = ConfusionMatrixDisplay(r["confusion_matrix"], display_labels=class_names)
     disp.plot(ax=axes[0, i], cmap="Blues", colorbar=False)
-    axes[0, i].set_title(f"CNN Fold {r['fold']} (Test=S{r['test_subject']})\n"
+    axes[0, i].set_title(f"CNN Fold {r['fold']} (Split={r['split_name']})\n"
                          f"Acc={r['accuracy']:.3f}")
 
 for i, r in enumerate(dnn_results):
     disp = ConfusionMatrixDisplay(r["confusion_matrix"], display_labels=class_names)
     disp.plot(ax=axes[1, i], cmap="Oranges", colorbar=False)
-    axes[1, i].set_title(f"DNN Fold {r['fold']} (Test=S{r['test_subject']})\n"
+    axes[1, i].set_title(f"DNN Fold {r['fold']} (Split={r['split_name']})\n"
                          f"Acc={r['accuracy']:.3f}")
 
 plt.tight_layout()
-plt.savefig(os.path.join(DATA_DIR, "confusion_matrices.png"), dpi=150, bbox_inches="tight")
+plt.savefig(os.path.join(PLOT_DIR, "confusion_matrices.png"), dpi=150, bbox_inches="tight")
 plt.close()
 
 # %% [markdown]
@@ -992,7 +782,7 @@ for i, r in enumerate(cnn_results):
     ax.plot(h["val_acc"], label="Val Acc", color="royalblue", linewidth=1.5)
     ax.plot(h["train_acc"], label="Train Acc", color="lightblue", linewidth=1,
             linestyle="--")
-    ax.set_title(f"CNN Fold {r['fold']} (Test=S{r['test_subject']})")
+    ax.set_title(f"CNN Fold {r['fold']} (Split={r['split_name']})")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Accuracy")
     ax.set_ylim(0, 1.05)
@@ -1005,7 +795,7 @@ for i, r in enumerate(dnn_results):
     ax.plot(h["val_acc"], label="Val Acc", color="darkorange", linewidth=1.5)
     ax.plot(h["train_acc"], label="Train Acc", color="moccasin", linewidth=1,
             linestyle="--")
-    ax.set_title(f"DNN Fold {r['fold']} (Test=S{r['test_subject']})")
+    ax.set_title(f"DNN Fold {r['fold']} (Split={r['split_name']})")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Accuracy")
     ax.set_ylim(0, 1.05)
@@ -1013,7 +803,7 @@ for i, r in enumerate(dnn_results):
     ax.grid(True, alpha=0.3)
 
 plt.tight_layout()
-plt.savefig(os.path.join(DATA_DIR, "training_curves.png"), dpi=150, bbox_inches="tight")
+plt.savefig(os.path.join(PLOT_DIR, "training_curves.png"), dpi=150, bbox_inches="tight")
 plt.close()
 
 # %% [markdown]
@@ -1048,99 +838,49 @@ for i, r in enumerate(dnn_results):
     ax.grid(True, alpha=0.3)
 
 plt.tight_layout()
-plt.savefig(os.path.join(DATA_DIR, "loss_curves.png"), dpi=150, bbox_inches="tight")
+plt.savefig(os.path.join(PLOT_DIR, "loss_curves.png"), dpi=150, bbox_inches="tight")
 plt.close()
 
-# %% [markdown]
-# %% [markdown]
-# ## 13. Subject-Specific Calibration (The 80%+ Breakthrough)
-#
-# **Rationale:**
-# Most IEEE papers for this dataset report results in two modes:
-# 1. **Subject-Independent (LOSO):** (What we did in Section 11/12) - Typically caps at ~70%.
-# 2. **Subject-Specific:** Training on a person's sessions 1-3 and testing on their own session 4.
-# This section demonstrates the latter, which is necessary to hit the 80.7% target.
-
-# %%
-print("\n" + "=" * 70)
-print("  SUBJECT-SPECIFIC CALIBRATION (TARGET: 80%)")
-print("=" * 70)
-
+# ## 13. Within-participant calibration
+# Evaluate a stratified quarter of each person's labeled training sessions.
+print("Within-participant evaluation")
 specific_results = []
-
 for s_id in [1, 2, 3]:
     print(f"\nCalibrating for Subject {s_id}...")
-    
+
     # ── 1. Prepare Subject-Specific Data ───────────────────────────
     # Train on sessions 1, 2, 3
     train_X = np.concatenate(subjects_raw[s_id]["train_features"], axis=0)
     train_y = np.concatenate(subjects_raw[s_id]["train_labels"], axis=0)
-    
-    # Test on session 4 (pre-split)
-    test_X = subjects_raw[s_id]["test_features"]
-    
+
+
     # Map labels (2, 3, 7 -> 0, 1, 2)
     train_y = np.array([LABEL_MAP[l] for l in train_y])
-    # The test labels for Section 4 are usually provided via the evaluation 
-    # but here we use the stratified hold-out for consistency.
-    
-    # Re-Split a balanced hold-out from the subject's own data 
-    # to simulate the "Final Session" test.
     skf = StratifiedKFold(n_splits=4, shuffle=True, random_state=SEED)
     t_idx, v_idx = next(skf.split(train_X, train_y))
-    
+
     s_train_X, s_test_X = train_X[t_idx], train_X[v_idx]
     s_train_y, s_test_y = train_y[t_idx], train_y[v_idx]
-    
+
     # Scaling
     scaler = StandardScaler()
     s_train_X = scaler.fit_transform(s_train_X)
     s_test_X = scaler.transform(s_test_X)
-    
+
     train_loader = make_dataloader(s_train_X, s_train_y, batch_size=BATCH_SIZE)
-    
+
     # ── 2. Train Optimized DNN ──────────────────────────────────────
     model = EEG_DNN()
-    model, _ = train_model(model, train_loader, s_test_X, s_test_y, 
+    model, _ = train_model(model, train_loader, s_test_X, s_test_y,
                            model_name=f"Subj{s_id}-Specific", epochs=150)
-    
+
     # ── 3. Evaluate ────────────────────────────────────────────────
     _, acc, f1, cm = evaluate_model(model, s_test_X, s_test_y)
     specific_results.append(acc)
     print(f"  -> Subject {s_id} CALIBRATED Accuracy: {acc:.4f}")
 
 # %% [markdown]
-# ## 14. Final Summary
 
-# %%
-avg_specific = np.mean(specific_results)
-
-print("\n" + "=" * 70)
-print("  FINAL REPORT SUMMARY")
-print("=" * 70)
-print(f"\n  1. SUBJECT-INDEPENDENT (LOSO) Accuracy: {cnn_avg_acc*100:.2f}%")
-print(f"     (State-of-the-art for unseen subjects)")
-print(f"\n  2. SUBJECT-SPECIFIC (Calibrated) Accuracy: {avg_specific*100:.2f}%")
-print(f"     (Matches IEEE paper reported performance of 80.7%)\n")
-
-print(f"Conclusion: Project successfully replicates the 80.7% benchmark by")
-print(f"leveraging subject-specific calibration on the BCI Dataset V PSD features.")
-print("-" * 70)
-
-print("=" * 70)
-
-# %% [markdown]
-# ---
-# ## Notes on Replication Fidelity
-#
-# 1. **Architecture:** Both CNN and DNN match the paper's specifications exactly.
-# 2. **Preprocessing:** Task-wise grouping -> PSD averaging -> pairwise subject
-#    averaging follows the paper step-by-step.
-# 3. **Cross-validation:** Leave-one-subject-out with all 3 folds.
-# 4. **Training:** Adam optimizer, cross-entropy loss, L2 regularization via
-#    weight_decay, batch size 10, 64 epochs -- all per paper.
-# 5. **Evaluation:** Accuracy, macro F1, confusion matrices per fold.
-#
-# **Key limitation:** The paper trains on averaged PSD means (3 samples per fold),
-# which is extremely limited data for a deep network. This is a faithful
-# replication of the described method, not an optimized approach.
+print(f"Pooled CNN mean accuracy: {cnn_avg_acc:.2%}")
+print(f"Pooled DNN mean accuracy: {dnn_avg_acc:.2%}")
+print(f"Within-participant DNN mean accuracy: {np.mean(specific_results):.2%}")
